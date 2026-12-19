@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/turn/v4"
 	"relaylab/internal/guard"
+	"relaylab/internal/payload"
 )
 
 func envOr(key, fallback string) string {
@@ -32,23 +34,25 @@ func envIntOr(key string, fallback int) int {
 func main() {
 	server := flag.String("server", envOr("TURN_SERVER", "coturn:3478"), "Local TURN server host:port")
 	realm := flag.String("realm", envOr("TURN_REALM", "relaylab.local"), "TURN realm")
-	user := flag.String("user", os.Getenv("TURN_USER"), "TURN username (or TURN_USER env)")
-	pass := flag.String("password", os.Getenv("TURN_PASSWORD"), "TURN password (or TURN_PASSWORD env)")
-	rate := flag.Int("rate", envIntOr("TURN_RATE", 5), "Global client->server UDP datagrams/sec (1..20)")
+	user := flag.String("user", os.Getenv("TURN_USER"), "TURN username")
+	pass := flag.String("password", os.Getenv("TURN_PASSWORD"), "TURN password")
+	rate := flag.Int("rate", envIntOr("TURN_RATE", 5), "Global datagrams/sec (1..20)")
 	maxDatagrams := flag.Int("max-datagrams", 1000, "Total UDP datagram budget (<=1000)")
 	cleanupReserve := flag.Int("cleanup-reserve", 100, "Reserved datagrams for cleanup")
-	dryRun := flag.Bool("dry-run", false, "Validate config and resolve target without sending packets")
-	allowLoopback := flag.Bool("allow-loopback", false, "Allow 127.0.0.1 target (local non-docker tests only)")
+	echoCount := flag.Int("echo-count", 5, "Echo iterations in cycle (>=5)")
+	payloadLen := flag.Int("payload-len", 128, "Random payload body length (64..512)")
+	dryRun := flag.Bool("dry-run", false, "Validate config without sending packets")
+	allowLoopback := flag.Bool("allow-loopback", false, "Allow 127.0.0.1 target")
 	flag.Parse()
 
 	if *user == "" || *pass == "" {
-		fmt.Fprintln(os.Stderr, "error: TURN_USER and TURN_PASSWORD (or --user/--password) are required")
+		fmt.Fprintln(os.Stderr, "error: TURN_USER and TURN_PASSWORD are required")
 		os.Exit(2)
 	}
 
 	host, portStr, err := net.SplitHostPort(*server)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: invalid --server %q: %v\n", *server, err)
+		fmt.Fprintf(os.Stderr, "error: invalid server %q: %v\n", *server, err)
 		os.Exit(2)
 	}
 	port, err := strconv.Atoi(portStr)
@@ -89,9 +93,7 @@ func main() {
 	}
 
 	resolvedTarget := fmt.Sprintf("%s:%d", targetIP.String(), port)
-	fmt.Printf("Target resolved: %s (realm=%s, rate=%d/s, budget=%d, reserve=%d)\n",
-		resolvedTarget, *realm, *rate, *maxDatagrams, *cleanupReserve)
-
+	fmt.Printf("Target resolved: %s (realm=%s, rate=%d/s, budget=%d)\n", resolvedTarget, *realm, *rate, *maxDatagrams)
 	if *dryRun {
 		fmt.Println("Dry-run OK: zero packets sent.")
 		return
@@ -99,19 +101,15 @@ func main() {
 
 	sockA, err := net.ListenPacket("udp4", ":0")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: listen A: %v\n", err)
-		os.Exit(1)
+		panic(err)
 	}
 	defer sockA.Close()
 
 	sockB, err := net.ListenPacket("udp4", ":0")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: listen B: %v\n", err)
-		os.Exit(1)
+		panic(err)
 	}
 	defer sockB.Close()
-
-	fmt.Printf("Sockets opened: A=%s, B=%s\n", sockA.LocalAddr(), sockB.LocalAddr())
 
 	lf := logging.NewDefaultLoggerFactory()
 	clientA, err := turn.NewClient(&turn.ClientConfig{
@@ -125,8 +123,7 @@ func main() {
 		LoggerFactory:  lf,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: NewClient A: %v\n", err)
-		os.Exit(1)
+		panic(err)
 	}
 	defer clientA.Close()
 
@@ -141,54 +138,109 @@ func main() {
 		LoggerFactory:  lf,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: NewClient B: %v\n", err)
-		os.Exit(1)
+		panic(err)
 	}
 	defer clientB.Close()
 
 	if err := clientA.Listen(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: Listen A: %v\n", err)
-		os.Exit(1)
+		panic(err)
 	}
 	if err := clientB.Listen(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: Listen B: %v\n", err)
-		os.Exit(1)
+		panic(err)
 	}
 
-	mappedA, err := clientA.SendBindingRequest()
+	relayConnA, err := clientA.Allocate()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: STUN Binding A: %v\n", err)
-		os.Exit(1)
+		panic(err)
 	}
-	mappedB, err := clientB.SendBindingRequest()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: STUN Binding B: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("STUN Binding OK: mapped_A=%s, mapped_B=%s\n", mappedA, mappedB)
+	defer relayConnA.Close()
 
-	relayA, err := clientA.Allocate()
+	relayConnB, err := clientB.Allocate()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: Allocate A: %v\n", err)
-		os.Exit(1)
+		panic(err)
 	}
-	relayB, err := clientB.Allocate()
-	if err != nil {
-		_ = relayA.Close()
-		fmt.Fprintf(os.Stderr, "error: Allocate B: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("TURN Allocate OK: relay_A=%s, relay_B=%s\n", relayA.LocalAddr(), relayB.LocalAddr())
+	defer relayConnB.Close()
 
-	if relayA.LocalAddr().String() == relayB.LocalAddr().String() {
-		fmt.Fprintln(os.Stderr, "error: relay_A and relay_B are identical")
-		os.Exit(1)
+	addrRelayA := relayConnA.LocalAddr()
+	addrRelayB := relayConnB.LocalAddr()
+	fmt.Printf("Allocations OK: relay_A=%s, relay_B=%s\n", addrRelayA, addrRelayB)
+
+	// Step 4: CreatePermission for each other's relay address
+	if err := clientA.CreatePermission(addrRelayB); err != nil {
+		panic(fmt.Errorf("CreatePermission A->B: %w", err))
+	}
+	if err := clientB.CreatePermission(addrRelayA); err != nil {
+		panic(fmt.Errorf("CreatePermission B->A: %w", err))
+	}
+	fmt.Println("Permissions OK: cross-peer permissions established")
+
+	// Goroutine for B: auto-echo worker
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	bEchoErrors := make(chan error, *echoCount)
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			_ = relayConnB.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, from, err := relayConnB.ReadFrom(buf)
+			if err != nil {
+				continue
+			}
+			resp, err := payload.MakeEcho(buf[:n])
+			if err != nil {
+				bEchoErrors <- fmt.Errorf("B MakeEcho: %w", err)
+				return
+			}
+			if _, err := relayConnB.WriteTo(resp, from); err != nil {
+				bEchoErrors <- fmt.Errorf("B WriteTo: %w", err)
+				return
+			}
+		}
+	}()
+
+	// Client A: send random payloads and verify byte-to-byte echo
+	verifiedCount := 0
+	readBuf := make([]byte, 1500)
+	for seq := 1; seq <= *echoCount; seq++ {
+		p, err := payload.Generate(1, uint16(seq), *payloadLen)
+		if err != nil {
+			panic(err)
+		}
+
+		t0 := time.Now()
+		if _, err := relayConnA.WriteTo(p, addrRelayB); err != nil {
+			panic(fmt.Errorf("A WriteTo: %w", err))
+		}
+
+		_ = relayConnA.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, from, err := relayConnA.ReadFrom(readBuf)
+		if err != nil {
+			panic(fmt.Errorf("A ReadFrom timeout on seq %d: %w", seq, err))
+		}
+		rtt := time.Since(t0)
+
+		if from.String() != addrRelayB.String() {
+			panic(fmt.Errorf("A received echo from unexpected peer %s, expected %s", from, addrRelayB))
+		}
+
+		if err := payload.VerifyEcho(p, readBuf[:n], 1, uint16(seq)); err != nil {
+			panic(fmt.Errorf("A VerifyEcho seq %d: %w", seq, err))
+		}
+		verifiedCount++
+		fmt.Printf("Echo #%d verified byte-to-byte (len=%d, rtt=%v)\n", seq, n, rtt)
 	}
 
 	g.EnterCleanup()
-	_ = relayA.Close()
-	_ = relayB.Close()
+	_ = relayConnA.Close()
+	_ = relayConnB.Close()
 
 	ops, cleanup, total := g.Stats()
-	fmt.Printf("v0.1 smoke OK: datagrams ops=%d, cleanup=%d, total=%d\n", ops, cleanup, total)
+	fmt.Printf("v0.2 OK: %d/%d echo verified, datagrams ops=%d, cleanup=%d, total=%d\n",
+		verifiedCount, *echoCount, ops, cleanup, total)
 }
