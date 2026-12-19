@@ -1,0 +1,35 @@
+services:
+  coturn:
+    image: coturn/coturn:4.6.2-alpine
+    container_name: relaylab-coturn
+    command:
+      - "-c"
+      - "/etc/coturn/turnserver.conf"
+      - "--realm=${TURN_REALM}"
+      - "--user=${TURN_USER}:${TURN_PASSWORD}"
+    volumes:
+      - ./deploy/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    networks:
+      - relaynet
+    restart: unless-stopped
+
+  cli:
+    image: alpine:3.20
+    profiles: ["cli"]
+    depends_on:
+      - coturn
+    env_file:
+      - .env
+    environment:
+      - TURN_SERVER=coturn:3478
+    volumes:
+      - ./bin/relaylab:/usr/local/bin/relaylab:ro
+      - ./reports:/reports
+    networks:
+      - relaynet
+    entrypoint: ["/usr/local/bin/relaylab"]
+
+networks:
+  relaynet:
+    driver: bridge
+    internal: true
